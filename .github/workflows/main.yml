@@ -77,6 +77,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: voxel-rust-apk
-          path: ${{ env.PROJECT_DIR }}/target/android-artifacts/release/apk/*.apk
+          path: ${{ env.PROJECT_DIR }}/target/release/apk/*.apk
           if-no-files-found: error
           
