@@ -1,0 +1,82 @@
+name: Build APK from zip
+
+on:
+  push:
+    paths:
+      - "*.zip"
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "zip file name in repo root (leave empty to use the first zip found)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip project and locate Cargo.toml
+        shell: bash
+        env:
+          ZIP_INPUT: ${{ inputs.zip_path }}
+        run: |
+          set -euo pipefail
+          ZIP="${ZIP_INPUT:-}"
+          if [ -z "$ZIP" ]; then
+            ZIP=$(ls *.zip | head -n 1)
+          fi
+          if [ ! -f "$ZIP" ]; then
+            echo "zip not found: $ZIP"
+            exit 1
+          fi
+          echo "Unzipping: $ZIP"
+          rm -rf project
+          unzip -q -o "$ZIP" -d project
+          CARGO_FILE=$(find project -name Cargo.toml -not -path "*/target/*" \
+            | awk '{ print length($0), $0 }' | sort -n | head -n 1 | cut -d' ' -f2-)
+          if [ -z "$CARGO_FILE" ]; then
+            echo "No Cargo.toml inside the zip"
+            find project -maxdepth 3 | head -n 50
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$CARGO_FILE")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project found at: $PROJECT_DIR"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ env.PROJECT_DIR }}
+
+      - name: Install cargo-apk
+        run: cargo install cargo-apk --locked
+
+      - name: Create signing key (test key, generated fresh each build)
+        run: |
+          keytool -genkey -v -keystore "$HOME/release.keystore" -storepass android \
+            -alias key -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Voxel Rust,O=Test,C=US"
+
+      - name: Build APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          CARGO_APK_RELEASE_KEYSTORE: ${{ github.workspace }}/../release.keystore
+          CARGO_APK_RELEASE_KEYSTORE_PASSWORD: android
+        run: |
+          export CARGO_APK_RELEASE_KEYSTORE="$HOME/release.keystore"
+          cargo apk build --lib --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: voxel-rust-apk
+          path: ${{ env.PROJECT_DIR }}/target/android-artifacts/release/apk/*.apk
+          if-no-files-found: error
+          
