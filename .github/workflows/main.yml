@@ -3,80 +3,163 @@ name: Build APK from zip
 on:
   push:
     paths:
-      - "*.zip"
+      - '*.zip'
   workflow_dispatch:
     inputs:
       zip_path:
-        description: "zip file name in repo root (leave empty to use the first zip found)"
+        description: 'ZIP file name in the repository root (blank = use the first ZIP found)'
         required: false
-        default: ""
+        default: ''
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Unzip project and locate Cargo.toml
+      - name: Extract project and locate Cargo.toml
         shell: bash
         env:
           ZIP_INPUT: ${{ inputs.zip_path }}
         run: |
           set -euo pipefail
-          ZIP="${ZIP_INPUT:-}"
-          if [ -z "$ZIP" ]; then
-            ZIP=$(ls *.zip | head -n 1)
-          fi
-          if [ ! -f "$ZIP" ]; then
-            echo "zip not found: $ZIP"
-            exit 1
-          fi
-          echo "Unzipping: $ZIP"
-          rm -rf project
-          unzip -q -o "$ZIP" -d project
-          CARGO_FILE=$(find project -name Cargo.toml -not -path "*/target/*" \
-            | awk '{ print length($0), $0 }' | sort -n | head -n 1 | cut -d' ' -f2-)
-          if [ -z "$CARGO_FILE" ]; then
-            echo "No Cargo.toml inside the zip"
-            find project -maxdepth 3 | head -n 50
-            exit 1
-          fi
-          PROJECT_DIR=$(dirname "$CARGO_FILE")
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project found at: $PROJECT_DIR"
 
-      - name: Install Rust
+          ZIP="$ZIP_INPUT"
+          if [ -z "$ZIP" ]; then
+            ZIP="$(find . -maxdepth 1 -type f -iname '*.zip' -printf '%f\n' | sort | head -n 1)"
+          fi
+
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo 'ERROR: No ZIP file found in the repository root.'
+            echo 'Put the project ZIP beside this workflow, or enter its name in Run workflow.'
+            exit 1
+          fi
+
+          echo "Extracting: $ZIP"
+          rm -rf project
+          mkdir -p project
+          unzip -q -o "$ZIP" -d project
+
+          CARGO_FILE="$(find project -type f -name Cargo.toml -not -path '*/target/*' -print | awk '{ print length($0), $0 }' | sort -n | head -n 1 | cut -d' ' -f2-)"
+          if [ -z "$CARGO_FILE" ]; then
+            echo 'ERROR: Cargo.toml was not found inside the ZIP.'
+            find project -maxdepth 4 -type f | sort | head -n 100
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$CARGO_FILE")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project directory: $PROJECT_DIR"
+
+      - name: Install Rust for Android ARM64
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
 
-      - name: Cache cargo
+      - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: ${{ env.PROJECT_DIR }}
 
+      # Fix E0689 in src/world.rs: explicitly type the numeric ranges as i32,
+      # so dx.abs(), dz.abs(), and (dy - 3).abs() have an unambiguous type.
+      - name: Patch ambiguous integer types in world.rs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          matches = list(Path('project').rglob('world.rs'))
+          if not matches:
+              print('ERROR: src/world.rs was not found in the extracted project.')
+              sys.exit(1)
+
+          patched_files = 0
+          for path in matches:
+              source = path.read_text(encoding='utf-8')
+              original = source
+
+              source, dy_count = re.subn(
+                  r'for dy in 2\.\.=?5\s*\{',
+                  'for dy in 2_i32..=5_i32 {',
+                  source,
+                  count=1,
+              )
+              source, radius_count = re.subn(
+                  r'let radius\s*=\s*if dy == 5\s*\{\s*1\s*\}\s*else\s*\{\s*2\s*\};',
+                  'let radius: i32 = if dy == 5 { 1 } else { 2 };',
+                  source,
+                  count=1,
+              )
+
+              already_fixed = (
+                  'for dy in 2_i32..=5_i32 {' in source
+                  and 'let radius: i32 = if dy == 5' in source
+              )
+              if dy_count == 1 and radius_count == 1:
+                  path.write_text(source, encoding='utf-8')
+                  patched_files += 1
+                  print(f'Patched {path}')
+              elif already_fixed and source == original:
+                  print(f'Already fixed: {path}')
+              else:
+                  print(f'ERROR: Expected code pattern was not found in {path}.')
+                  print('The ZIP may contain a different version of world.rs; no silent patch was applied.')
+                  sys.exit(1)
+
+          if patched_files == 0:
+              print('The source already contains the required i32 annotations.')
+          PY
+
       - name: Install cargo-apk
         run: cargo install cargo-apk --locked
 
-      - name: Create signing key (test key, generated fresh each build)
+      - name: Create temporary APK signing key
+        shell: bash
         run: |
-          keytool -genkey -v -keystore "$HOME/release.keystore" -storepass android \
-            -alias key -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Voxel Rust,O=Test,C=US"
+          set -euo pipefail
+          keytool -genkeypair -v \
+            -keystore "$HOME/release.keystore" \
+            -storepass android \
+            -alias key \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname 'CN=Voxel Rust,O=Test,C=US'
 
-      - name: Build APK
+      - name: Build release APK
         working-directory: ${{ env.PROJECT_DIR }}
         env:
-          CARGO_APK_RELEASE_KEYSTORE: ${{ github.workspace }}/../release.keystore
           CARGO_APK_RELEASE_KEYSTORE_PASSWORD: android
+        shell: bash
         run: |
+          set -euo pipefail
           export CARGO_APK_RELEASE_KEYSTORE="$HOME/release.keystore"
           cargo apk build --lib --release
 
-      - name: Upload APK
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          APK_PATH="$(find target -type f -name '*.apk' -print -quit)"
+          if [ -z "$APK_PATH" ]; then
+            echo 'ERROR: Build finished but no APK was found under target/.'
+            find target -maxdepth 6 -type f | sort | tail -n 100
+            exit 1
+          fi
+          cp "$APK_PATH" "$GITHUB_WORKSPACE/dist/voxel-rust.apk"
+          echo "APK copied from: $APK_PATH"
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: voxel-rust-apk
-          path: ${{ env.PROJECT_DIR }}/target/release/apk/*.apk
+          path: dist/voxel-rust.apk
           if-no-files-found: error
+          retention-days: 14
           
